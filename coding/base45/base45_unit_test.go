@@ -707,6 +707,40 @@ func TestStdError(t *testing.T) {
 	})
 }
 
+// TestStreamDecoder_LargeInput is a regression test for a streaming decode bug:
+// the StreamDecoder used to decode each fixed-size read (up to 1024 bytes)
+// independently. Because base45 requires the whole encoded length to be
+// congruent to 0 or 2 modulo 3, a read that returned 1024 bytes (1024 mod 3 = 1)
+// was rejected with InvalidLengthError, so any encoded stream larger than the
+// read buffer could not be decoded even though it was valid. The decoder must
+// round-trip encoded input of any size produced by the StreamEncoder.
+func TestStreamDecoder_LargeInput(t *testing.T) {
+	// Encoded length exceeds the former 1024-byte read buffer for all of these.
+	for _, size := range []int{683, 700, 1024, 2048, 5000} {
+		t.Run("roundtrip", func(t *testing.T) {
+			original := make([]byte, size)
+			for i := range original {
+				original[i] = byte(i * 7)
+			}
+
+			var encoded bytes.Buffer
+			encoder := NewStreamEncoder(&encoded)
+			_, err := encoder.Write(original)
+			assert.Nil(t, err)
+			assert.Nil(t, encoder.Close())
+			assert.Greater(t, encoded.Len(), 1024)
+
+			file := mock.NewFile(encoded.Bytes(), "large.txt")
+			defer file.Close()
+			decoder := NewStreamDecoder(file)
+
+			decoded, err := io.ReadAll(decoder)
+			assert.Nil(t, err)
+			assert.Equal(t, original, decoded)
+		})
+	}
+}
+
 func TestStreamError(t *testing.T) {
 	t.Run("stream encoder close with writer error", func(t *testing.T) {
 		errorWriter := mock.NewErrorWriteCloser(assert.AnError)

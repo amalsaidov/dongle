@@ -289,13 +289,13 @@ func (e *StreamEncoder) Close() error {
 // It provides efficient decoding for large data streams by processing data
 // in chunks and maintaining an internal buffer for partial reads.
 type StreamDecoder struct {
-	reader    io.Reader  // Underlying reader for encoded input
-	buffer    []byte     // Buffer for decoded data not yet read
-	pos       int        // Current position in the decoded buffer
-	alphabet  string     // The alphabet used for decoding
-	readBuf   [1024]byte // Reusable buffer for reading encoded data
-	decodeMap [256]byte  // Reusable decode map to avoid creating decoders
-	Error     error      // Error field for storing decoding errors
+	reader    io.Reader // Underlying reader for encoded input
+	buffer    []byte    // Buffer for decoded data not yet read
+	pos       int       // Current position in the decoded buffer
+	alphabet  string    // The alphabet used for decoding
+	decodeMap [256]byte // Reusable decode map to avoid creating decoders
+	done      bool      // Whether the encoded input has been read and decoded
+	Error     error     // Error field for storing decoding errors
 }
 
 // NewStreamDecoder creates a new streaming base45 decoder that reads encoded data
@@ -313,44 +313,56 @@ func NewStreamDecoder(r io.Reader) io.Reader {
 }
 
 // Read implements the io.Reader interface for streaming base45 decoding.
-// Reads and decodes base45 data from the underlying reader in chunks.
-// Maintains an internal buffer to handle partial reads efficiently.
+// base45 validates the length of the whole encoded input (it must be congruent
+// to 0 or 2 modulo 3) and its trailing group may be two characters, so the
+// stream cannot be decoded in independent fixed-size chunks: a read boundary
+// that falls inside a 3-character group would otherwise be rejected as an
+// invalid length or decoded incorrectly. The encoded input is therefore read
+// in full and decoded once, buffering the result for subsequent reads.
 func (d *StreamDecoder) Read(p []byte) (n int, err error) {
 	if d.Error != nil {
 		return 0, d.Error
 	}
 
-	// Return buffered data if available
+	// Return buffered decoded data if available
 	if d.pos < len(d.buffer) {
 		n = copy(p, d.buffer[d.pos:])
 		d.pos += n
+		if d.pos == len(d.buffer) {
+			d.buffer = nil
+			d.pos = 0
+		}
 		return n, nil
 	}
 
-	// Read encoded data in chunks
-	rn, err := d.reader.Read(d.readBuf[:])
-	if err != nil && err != io.EOF {
-		return 0, err
-	}
-
-	if rn == 0 {
+	if d.done {
 		return 0, io.EOF
 	}
 
-	// Decode the data directly using our decode map
-	decoded, err := d.decode(d.readBuf[:rn])
+	// Read all encoded data and decode it as a single base45 value.
+	encoded, err := io.ReadAll(d.reader)
 	if err != nil {
 		return 0, err
 	}
+	d.done = true
 
-	// Copy decoded data to the provided buffer
-	n = copy(p, decoded)
-	if n < len(decoded) {
-		// Buffer remaining data for next read
-		d.buffer = decoded[n:]
-		d.pos = 0
+	if len(encoded) == 0 {
+		return 0, io.EOF
 	}
 
+	decoded, err := d.decode(encoded)
+	if err != nil {
+		d.Error = err
+		return 0, err
+	}
+
+	d.buffer = decoded
+	n = copy(p, decoded)
+	d.pos = n
+	if d.pos == len(d.buffer) {
+		d.buffer = nil
+		d.pos = 0
+	}
 	return n, nil
 }
 
